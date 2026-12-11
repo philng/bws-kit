@@ -1,0 +1,25 @@
+# Development tooling for this repo. `mise install`, then `mise run check`.
+# Hosts that only *use* bws-kit don't need mise: see README, Install.
+
+[tools]
+python = "3.12"
+
+[tasks.lint]
+description = "Python and shell syntax"
+run = [
+  "python3 -I -m py_compile bws-kit scripts/check_public_safe.py",
+  "sh -n install.sh",
+  "sh -n scripts/archive.sh",
+]
+
+[tasks.test]
+description = "Offline tests (a fake bws stands in for Bitwarden)"
+run = "python3 -I -m unittest discover -s tests -p 'test_*.py'"
+
+[tasks."check:public"]
+description = "Fail if anything secret or identifying is tracked in git"
+run = "python3 -I scripts/check_public_safe.py"
+
+[tasks.check]
+description = "Everything CI runs"
+depends = ["check:public", "lint", "test"]

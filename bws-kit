@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""bws-kit: small helpers around Bitwarden Secrets Manager (bws) and the
+Bitwarden password manager CLI (bw), shared by several repos and hosts.
+
+    bws-kit login [--eu] [--project NAME]   save the access token (and project), test them
+    bws-kit token                           replace a refused or expired access token
+    bws-kit doctor [-p P]                   check tools, token and project access
+    bws-kit creds get|set NAME [VALUE]      read or write one saved credential
+    bws-kit project NAME                    print the project's id, creating it if missing
+    bws-kit run [-p P]... -- CMD [ARG...]   run CMD with the projects' secrets as env vars
+    bws-kit keys [-p P]                     list secret names (never values)
+    bws-kit get KEY [-p P]                  print one secret's value
+    bws-kit ensure KEY SOURCE [-p P]        create KEY if it's missing; never overwrites
+    bws-kit put KEY (--ask L | --stdin)     create KEY or replace its value
+    bws-kit gen strong | words [N]          print a new random value
+    bws-kit vault-sync CONFIG [--check]     copy secrets into your personal vault
+
+Credentials: BWS_ACCESS_TOKEN, BWS_PROJECT_ID and BWS_SERVER_URL come from the
+environment, else from the macOS Keychain or Linux Secret Service, else from a
+mode-600 file (BWS_KIT_ENV_FILE, default ~/.config/$BWS_KIT_SERVICE/bws.env).
+BWS_KIT_SERVICE (default "bws-kit") names the Keychain entry and folder, so a
+repo can keep its own token apart from others.
+
+Secret values are never printed except by `get` and `gen`, which exist to be
+piped. Values go to `bws` as arguments (bws has no stdin option), so they are
+briefly visible to other processes of the same user.
+"""
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+
+VERSION = "0.1.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+SERVICE = os.environ.get("BWS_KIT_SERVICE") or "bws-kit"
+CRED_NAMES = ("BWS_ACCESS_TOKEN", "BWS_PROJECT_ID", "BWS_SERVER_URL")
+EU_SERVER = "https://vault.bitwarden.eu"
+US_SERVER = "https://vault.bitwarden.com"
+SECURE_NOTE, LOGIN, TEXT_FIELD, HIDDEN_FIELD = 2, 1, 0, 1
+TOKEN_HELP = "Secrets Manager > Machine accounts > (yours) > Access tokens > Create access token."
+
+
+def die(msg, code=1):
+    print(f"bws-kit: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, SERVICE)
+
+
+def env_file():
+    return os.environ.get("BWS_KIT_ENV_FILE") or os.path.join(config_dir(), "bws.env")
+
+
+# ---------------------------------------------------------------- credentials
+
+def _run_quiet(cmd, stdin=None):
+    try:
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    except OSError:
+        return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def read_env_file(path):
+    vals = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
+                if m:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    vals[m.group(1)] = v
+    except OSError:
+        pass
+    return vals
+
+
+def write_env_file(path, name, value):
+    if "\n" in value:
+        die("values can't contain newlines")
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    lines = []
+    try:
+        with open(path) as f:
+            lines = [ln.rstrip("\n") for ln in f]
+    except OSError:
+        pass
+    new = f'{name}="{value}"'
+    pat = re.compile(r'\s*#?\s*(?:export\s+)?' + re.escape(name) + "=")
+    for i, ln in enumerate(lines):
+        if pat.match(ln):
+            lines[i] = new
+            break
+    else:
+        lines.append(new)
+    old = os.umask(0o077)
+    try:
+        with open(path + ".tmp", "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(path + ".tmp", 0o600)
+        os.replace(path + ".tmp", path)
+    finally:
+        os.umask(old)
+
+
+def keystore():
+    """'keychain', 'secret-tool' or 'file'. BWS_KIT_STORE=file forces the file."""
+    if os.environ.get("BWS_KIT_STORE") == "file" or os.environ.get("BWS_KIT_ENV_FILE"):
+        return "file"
+    if shutil.which("security") and sys.platform == "darwin":
+        return "keychain"
+    if shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return "secret-tool"
+    return "file"
+
+
+def cred_get(name):
+    """Environment first, then the saved store. '' if not found."""
+    if os.environ.get(name):
+        return os.environ[name]
+    store = keystore()
+    v = None
+    if store == "keychain":
+        v = _run_quiet(["security", "find-generic-password", "-s", SERVICE, "-a", name, "-w"])
+    elif store == "secret-tool":
+        v = _run_quiet(["secret-tool", "lookup", "service", SERVICE, "name", name])
+    return v or read_env_file(env_file()).get(name, "")
+
+
+def cred_set(name, value):
+    store = keystore()
+    if store == "keychain":
+        r = subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE, "-a", name, "-w", value],
+                           capture_output=True, text=True)
+        if r.returncode:
+            die(f"couldn't save {name} in the Keychain: {r.stderr.strip()}")
+    elif store == "secret-tool":
+        r = subprocess.run(["secret-tool", "store", f"--label={SERVICE} {name}", "service", SERVICE, "name", name],
+                           input=value, capture_output=True, text=True)
+        if r.returncode:
+            die(f"couldn't save {name} with secret-tool: {r.stderr.strip()}")
+    else:
+        write_env_file(env_file(), name, value)
+    os.environ[name] = value
+
+
+def load_creds(need_project=False):
+    for n in CRED_NAMES:
+        v = cred_get(n)
+        if v:
+            os.environ[n] = v
+    if not os.environ.get("BWS_ACCESS_TOKEN"):
+        die("no Bitwarden access token: run `bws-kit login`")
+    if need_project and not os.environ.get("BWS_PROJECT_ID"):
+        die("no project: pass -p <name or id>, or run `bws-kit login --project <name>`")
+
+
+# ------------------------------------------------------------------------ bws
+
+class BwsError(Exception):
+    pass
+
+
+def bws(*args, ok_404=False):
+    if not shutil.which("bws"):
+        die("bws not found: install it (README, Install) or run `mise install`")
+    r = subprocess.run(["bws", *args], capture_output=True, text=True)
+    if r.returncode:
+        err = r.stderr.strip()
+        if ok_404 and "404" in err:
+            return None
+        if "invalid_client" in err or "401" in err:
+            die("Bitwarden refused the access token (expired or revoked): run `bws-kit token`")
+        if "404" in err:
+            raise BwsError(f"bws {args[0]} {args[1]}: not found, or the machine account can't access it "
+                           "(Secrets Manager > Projects > (project) > Machine accounts)")
+        raise BwsError(f"bws {args[0]} {args[1]} failed: {err}")
+    return r.stdout
+
+
+def projects():
+    return json.loads(bws("project", "list", "--output", "json") or "[]")
+
+
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def resolve_project(ref):
+    """A project id from an id or a name."""
+    if UUID.match(ref):
+        return ref
+    found = [p for p in projects() if p.get("name") == ref]
+    if not found:
+        raise BwsError(f"no project named {ref!r} that this machine account can see")
+    return found[0]["id"]
+
+
+def project_ids(refs):
+    refs = refs or [os.environ.get("BWS_PROJECT_ID", "")]
+    if not refs or not refs[0]:
+        die("no project: pass -p <name or id>, or run `bws-kit login --project <name>`")
+    return [resolve_project(r) for r in refs]
+
+
+def secrets_of(project_id):
+    """{key: secret dict} for one project. bws answers 404 for an empty project."""
+    out = bws("secret", "list", project_id, "--output", "json", ok_404=True)
+    return {s["key"]: s for s in json.loads(out or "[]")}
+
+
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def merged_values(pids):
+    """{key: value} across projects; a later project wins on the same key."""
+    vals = {}
+    for pid in pids:
+        vals.update({k: s.get("value", "") for k, s in secrets_of(pid).items()})
+    return vals
+
+
+def as_env(vals):
+    """Only keys that are valid environment variable names (e.g. not tofu/state-passphrase)."""
+    return {k: v for k, v in vals.items() if ENV_NAME.match(k)}
+
+
+def create_secret(key, value, project_id, note=""):
+    bws("secret", "create", f"--note={note}", "--output", "none", "--", key, value, project_id)
+
+
+def edit_secret(secret_id, value):
+    bws("secret", "edit", f"--value={value}", "--output", "none", "--", secret_id)
+
+
+# ------------------------------------------------------------------ generators
+
+def wordlist():
+    path = os.environ.get("BWS_KIT_WORDLIST") or os.path.join(HERE, "wordlists", "eff_large.txt")
+    try:
+        with open(path) as f:
+            w = [ln.split()[-1] for ln in f if ln.strip()]
+    except OSError:
+        die(f"word list not found: {path}")
+    w = [x for x in w if re.fullmatch(r"[a-z]+", x)]
+    if len(w) < 7000:
+        die(f"{path} looks truncated ({len(w)} words)")
+    return w
+
+
+def gen_strong():
+    return secrets.token_urlsafe(32)
+
+
+def gen_words(n=4):
+    """Random lowercase words joined by hyphens: easy to type on a phone or TV."""
+    w = wordlist()
+    return "-".join(secrets.choice(w) for _ in range(n))
+
+
+def generator(spec):
+    """'strong' or 'words[:N]' -> a function that makes a value."""
+    if spec == "strong":
+        return gen_strong
+    m = re.fullmatch(r"words(?::(\d+))?", spec)
+    if m:
+        n = int(m.group(1) or 4)
+        return lambda: gen_words(n)
+    die(f"unknown generator {spec!r}: use strong or words[:N]")
+
+
+def ask(label, default=None, hidden=False):
+    if not sys.stdin.isatty():
+        die(f"{label}: needs a terminal to ask")
+    hint = f" [{'Enter = generate' if hidden else 'Enter = ' + default}]" if default else ""
+    while True:
+        v = (getpass.getpass if hidden else input)(f"{label}{hint}: ").strip() or (default or "")
+        if v:
+            return v
+
+
+# ------------------------------------------------------------------- commands
+
+def cmd_login(a):
+    if a.eu:
+        cred_set("BWS_SERVER_URL", EU_SERVER)
+    load_server()
+    token = cred_get("BWS_ACCESS_TOKEN")
+    if token:
+        os.environ["BWS_ACCESS_TOKEN"] = token
+    if not token or not token_works():
+        print(("Bitwarden refused the saved access token (expired, revoked, or an EU account without --eu).\n"
+               if token else "") + TOKEN_HELP)
+        token = ask("Access token", hidden=True)
+        os.environ["BWS_ACCESS_TOKEN"] = token
+        if not token_works():
+            die("Bitwarden refused that token too (wrong token, or an EU account without --eu). Nothing saved.")
+        cred_set("BWS_ACCESS_TOKEN", token)
+        print("Access token saved.")
+    else:
+        print("Access token works.")
+    if a.project:
+        pid = ensure_project(a.project)
+        if cred_get("BWS_PROJECT_ID") != pid:
+            cred_set("BWS_PROJECT_ID", pid)
+        print(f"Project {a.project}: saved.")
+
+
+def load_server():
+    v = cred_get("BWS_SERVER_URL")
+    if v:
+        os.environ["BWS_SERVER_URL"] = v
+
+
+def token_works():
+    r = subprocess.run(["bws", "project", "list", "--output", "json"], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def cmd_token(a):
+    load_server()
+    print(TOKEN_HELP)
+    t = ask("New access token", hidden=True)
+    os.environ["BWS_ACCESS_TOKEN"] = t
+    if not token_works():
+        die("Bitwarden refused it: check the token and that its machine account can read the project. "
+            "The saved token is unchanged.")
+    cred_set("BWS_ACCESS_TOKEN", t)
+    print("Saved. Bitwarden accepts it.")
+
+
+def ensure_project(name):
+    found = [p for p in projects() if p.get("name") == name]
+    if found:
+        return found[0]["id"]
+    try:
+        p = json.loads(bws("project", "create", "--output", "json", "--", name))
+    except BwsError as e:
+        die(f"{e}\nCreate the project {name!r} in Secrets Manager and give your machine account "
+            "'Can read, write' on it, then rerun.")
+    print(f"Created project {name}.", file=sys.stderr)
+    return p["id"]
+
+
+def cmd_project(a):
+    load_creds()
+    print(ensure_project(a.name))
+
+
+def cmd_creds(a):
+    if a.action == "get":
+        print(cred_get(a.name))
+    else:
+        if a.value is None:
+            die("usage: bws-kit creds set NAME VALUE")
+        cred_set(a.name, a.value)
+
+
+def cmd_doctor(a):
+    fails = 0
+
+    def line(ok, what, fix=""):
+        nonlocal fails
+        print(f"  {'ok  ' if ok else 'FAIL'}  {what}")
+        if not ok:
+            fails += 1
+            if fix:
+                print(f"        fix: {fix}")
+    print(f"bws-kit {VERSION} (credentials: {keystore()}, service {SERVICE})")
+    line(bool(shutil.which("bws")), "bws installed", "install.sh or mise install")
+    for n in ("BWS_ACCESS_TOKEN", "BWS_PROJECT_ID"):
+        v = cred_get(n)
+        if v:
+            os.environ[n] = v
+        line(bool(v) or (n == "BWS_PROJECT_ID" and bool(a.project)), f"{n} saved", "bws-kit login --project <name>")
+    load_server()
+    if shutil.which("bws") and os.environ.get("BWS_ACCESS_TOKEN"):
+        good = token_works()
+        line(good, "Bitwarden accepts the access token", "bws-kit token")
+        refs = a.project or ([os.environ["BWS_PROJECT_ID"]] if os.environ.get("BWS_PROJECT_ID") else [])
+        for ref in refs if good else []:
+            try:
+                n = len(secrets_of(resolve_project(ref)))
+                line(True, f"project {ref}: {n} secrets readable")
+            except BwsError as e:
+                line(False, f"project {ref}: {e}", "give the machine account access to the project")
+    sys.exit(1 if fails else 0)
+
+
+def cmd_run(a):
+    load_creds()
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        die("usage: bws-kit run [-p P]... -- CMD [ARG...]")
+    env = dict(os.environ)
+    try:
+        env.update(as_env(merged_values(project_ids(a.project))))
+    except BwsError as e:
+        die(str(e))
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except OSError as e:
+        die(f"{cmd[0]}: {e.strerror}", 127)
+
+
+def cmd_keys(a):
+    load_creds()
+    for pid in project_ids(a.project):
+        for k in sorted(secrets_of(pid)):
+            print(k)
+
+
+def cmd_get(a):
+    load_creds()
+    vals = merged_values(project_ids(a.project))
+    if a.key not in vals:
+        die(f"{a.key} not found", 3)
+    sys.stdout.write(vals[a.key] + ("" if a.no_newline else "\n"))
+
+
+def cmd_ensure(a):
+    load_creds()
+    pid = project_ids([a.project] if a.project else None)[0]
+    have = secrets_of(pid)
+    if a.key in have:
+        print(f"{a.key}: exists")
+        return
+    if a.dry_run:
+        print(f"{a.key}: would create")
+        return
+    if a.generate:
+        value = generator(a.generate)()
+    elif a.ask:
+        default = generator(a.default_generate)() if a.default_generate else a.default
+        value = ask(a.ask, default, hidden=a.hidden)
+    elif a.command:
+        # Runs with this project's secrets in its environment, so a value can
+        # be derived from another (e.g. rclone obscure of a password).
+        env = dict(os.environ, **as_env({k: s.get("value", "") for k, s in have.items()}))
+        r = subprocess.run(["sh", "-c", a.command], env=env, stdout=subprocess.PIPE, text=True)
+        if r.returncode or not r.stdout.strip():
+            die(f"{a.key}: the command failed or printed nothing; nothing created")
+        value = r.stdout.strip()
+    elif a.value_env:
+        value = os.environ.get(a.value_env) or die(f"{a.value_env} is empty")
+    else:
+        die("give one of --generate, --ask, --command or --value-env")
+    create_secret(a.key, value, pid, a.note or "")
+    print(f"{a.key}: created")
+
+
+def cmd_put(a):
+    load_creds()
+    pid = project_ids([a.project] if a.project else None)[0]
+    if a.stdin:
+        value = sys.stdin.read().rstrip("\n")
+    elif a.ask:
+        value = ask(a.ask, hidden=a.hidden)
+    else:
+        die("give --ask LABEL or --stdin")
+    if not value:
+        die("empty value; nothing changed")
+    have = secrets_of(pid)
+    if a.key in have:
+        edit_secret(have[a.key]["id"], value)
+        print(f"{a.key}: updated")
+    else:
+        create_secret(a.key, value, pid, a.note or "")
+        print(f"{a.key}: created")
+
+
+def cmd_gen(a):
+    print(gen_strong() if a.kind == "strong" else gen_words(a.n))
+
+
+# ----------------------------------------------------------------- vault-sync
+# Copies values from Secrets Manager into your personal vault (Password
+# Manager): Login items (so the browser extension can fill them) and secure
+# notes (e.g. recovery keys, in case the Secrets Manager project is lost).
+# Secrets Manager stays the source of truth: rerun after a rotation.
+
+def fill(text, variables):
+    return re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: variables.get(m.group(1), m.group(0)), text)
+
+
+def load_sync_config(path, variables):
+    with open(path) as f:
+        cfg = json.load(f)
+    for k in ("marker",):
+        if not cfg.get(k):
+            die(f"{path}: needs a {k!r}")
+
+    def deep(x):
+        if isinstance(x, str):
+            return fill(x, variables)
+        if isinstance(x, list):
+            return [deep(i) for i in x]
+        if isinstance(x, dict):
+            return {k: deep(v) for k, v in x.items()}
+        return x
+    cfg = deep(cfg)
+    left = re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", json.dumps([cfg.get("logins"), cfg.get("notes")]))
+    if left:
+        die(f"{path}: no value for {{{left[0]}}}: pass --var {left[0]}=...")
+    return cfg
+
+
+def source_tag(key):
+    return f"Secrets Manager: {key}"
+
+
+def wanted_items(cfg, values):
+    """[(kind, name, source, desired fields)] for everything whose secrets exist; and the missing keys."""
+    out, missing = [], []
+    for lg in cfg.get("logins", []):
+        if lg["secret"] not in values:
+            missing.append(lg["secret"])
+            continue
+        out.append(("login", lg, source_tag(lg["secret"])))
+    for nt in cfg.get("notes", []):
+        miss = [k for k in nt["keys"] if k not in values]
+        if miss:
+            missing += miss
+            continue
+        out.append(("note", nt, nt["name"]))
+    return out, missing
+
+
+def managed_fields(marker, source):
+    return [{"name": "managed-by", "value": marker, "type": TEXT_FIELD, "linkedId": None},
+            {"name": "source", "value": source, "type": TEXT_FIELD, "linkedId": None}]
+
+
+def field(item, name):
+    return next((f.get("value") for f in item.get("fields") or [] if f.get("name") == name), None)
+
+
+def desired_item(kind, spec, source, values, marker, folder_id, current=None):
+    """The item as it should be. Fields and parts not ours (TOTP, passkeys, extra fields) are kept."""
+    item = dict(current or {"organizationId": None, "collectionIds": None, "favorite": False, "reprompt": 0})
+    ours = {"managed-by", "source"}
+    if kind == "note":
+        ours |= set(spec["keys"])
+    keep = [f for f in item.get("fields") or [] if f.get("name") not in ours]
+    item["fields"] = keep + managed_fields(marker, source)
+    item.update(name=spec["name"], notes=spec.get("notes", spec.get("text", "")) or None, folderId=folder_id)
+    if kind == "login":
+        item["type"] = LOGIN
+        login = dict(item.get("login") or {"totp": None})
+        old = {u.get("uri"): u for u in login.get("uris") or []}
+        login.update(username=spec.get("username"), password=values[spec["secret"]],
+                     uris=[old.get(u) or {"match": None, "uri": u} for u in spec.get("uris", [])])
+        item["login"] = login
+    else:
+        item.update(type=SECURE_NOTE, secureNote={"type": 0}, login=None, card=None, identity=None)
+        item["fields"] += [{"name": k, "value": values[k], "type": HIDDEN_FIELD, "linkedId": None}
+                           for k in spec["keys"]]
+    return item
+
+
+def view(item):
+    """What we compare to tell 'unchanged' from 'update'."""
+    login = item.get("login") or {}
+    return {"name": item.get("name"), "notes": item.get("notes") or None, "folderId": item.get("folderId"),
+            "type": item.get("type"), "u": login.get("username"), "p": login.get("password"),
+            "uris": [u.get("uri") for u in login.get("uris") or []],
+            "fields": sorted((f.get("name") or "", f.get("value") or "") for f in item.get("fields") or [])}
+
+
+def changes(current, desired):
+    a, b = view(current), view(desired)
+    names = {"name": "name", "u": "username", "p": "password", "uris": "URLs", "notes": "notes",
+             "folderId": "folder", "fields": "fields", "type": "type"}
+    return [names[k] for k in a if a[k] != b[k]]
+
+
+def find_managed(items, marker, kind, spec, source):
+    for it in items:
+        if field(it, "managed-by") == marker and field(it, "source") == source:
+            return it
+    # Adopt a hand-made item of the same name and type.
+    t = LOGIN if kind == "login" else SECURE_NOTE
+    same = [it for it in items if it.get("name") == spec["name"] and it.get("type") == t]
+    if len(same) > 1:
+        die(f'{len(same)} items named "{spec["name"]}" in your vault: delete the extras and rerun')
+    return same[0] if same else None
+
+
+def fingerprint(cfg, values):
+    """Hash of what the vault should hold, so --is-current can answer without the vault."""
+    wanted, _ = wanted_items(cfg, values)
+    used = sorted({k for kind, s, _ in wanted for k in ([s["secret"]] if kind == "login" else s["keys"])})
+    data = [cfg.get("folder"), cfg["marker"], cfg.get("logins", []), cfg.get("notes", []),
+            [values[k] for k in used]]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def marker_path(cfg):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", cfg["marker"])
+    return os.path.join(config_dir(), f"vault-sync-{safe}.sha256")
+
+
+class Bw:
+    """The bw CLI with its own data folder, so it never disturbs your own bw login."""
+
+    def __init__(self, appdata, server):
+        os.makedirs(appdata, mode=0o700, exist_ok=True)
+        os.chmod(appdata, 0o700)
+        self.env = dict(os.environ, BITWARDENCLI_APPDATA_DIR=appdata, BW_NOINTERACTION="true")
+        self.server = server
+
+    def run(self, *args, stdin=None, env=None):
+        r = subprocess.run(["bw", *args], input=stdin, capture_output=True, text=True, env=env or self.env)
+        if r.returncode:
+            die(f"`bw {args[0]}` failed: {(r.stderr or r.stdout).strip()[:300]}")
+        return r.stdout
+
+    def status(self):
+        return json.loads(self.run("status") or "{}")
+
+    def open(self, client_id=None, client_secret=None):
+        st = self.status()
+        have = st.get("serverUrl") or US_SERVER
+        if have.rstrip("/") in ("https://bitwarden.com",):
+            have = US_SERVER
+        if have.rstrip("/") != self.server:
+            if st.get("status") != "unauthenticated":
+                subprocess.run(["bw", "logout"], capture_output=True, env=self.env)
+            self.run("config", "server", self.server)
+            st = self.status()
+        if st.get("status") == "unauthenticated":
+            if client_id and client_secret:
+                print("Logging in to your vault with your API key...", file=sys.stderr)
+                self.run("login", "--apikey", env=dict(self.env, BW_CLIENTID=client_id, BW_CLIENTSECRET=client_secret))
+            else:
+                print("Log in to your personal Bitwarden vault:", file=sys.stderr)
+                env = dict(self.env)
+                env.pop("BW_NOINTERACTION")
+                r = subprocess.run(["bw", "login", "--raw"], stdout=subprocess.PIPE, text=True, env=env)
+                if r.returncode or not r.stdout.strip():
+                    die("Bitwarden login didn't complete")
+                self.env["BW_SESSION"] = r.stdout.strip()
+                return
+        if not self.env.get("BW_SESSION"):
+            pw = os.environ.get("BW_PASSWORD")
+            if not pw:
+                if not sys.stdin.isatty():
+                    die("unlocking the vault needs a terminal (or BW_PASSWORD)")
+                pw = getpass.getpass("Master password (unlocks your vault): ")
+            r = subprocess.run(["bw", "unlock", "--passwordenv", "BWK_PW", "--raw"], capture_output=True,
+                               text=True, env=dict(self.env, BWK_PW=pw))
+            if r.returncode or not r.stdout.strip():
+                die("couldn't unlock the vault (wrong master password?)")
+            self.env["BW_SESSION"] = r.stdout.strip()
+        self.run("sync")
+
+    def lock(self):
+        subprocess.run(["bw", "lock"], capture_output=True, env=self.env)
+
+    def encode(self, obj):
+        return base64.b64encode(json.dumps(obj).encode()).decode()
+
+
+def cmd_vault_sync(a):
+    variables = dict(v.split("=", 1) for v in a.var or [])
+    cfg = load_sync_config(a.config, variables)
+    load_creds()
+    load_server()
+    pids = project_ids(a.project or ([cfg["project"]] if cfg.get("project") else None))
+    values = merged_values(pids)
+    wanted, missing = wanted_items(cfg, values)
+    if missing:
+        print(f"Not in Secrets Manager yet, so skipped: {' '.join(sorted(set(missing)))}")
+    if a.is_current:
+        try:
+            with open(marker_path(cfg)) as f:
+                sys.exit(0 if f.read().strip() == fingerprint(cfg, values) and not missing else 1)
+        except OSError:
+            sys.exit(1)
+    if not shutil.which("bw"):
+        die("bw not found: install the Bitwarden CLI (mise install)")
+    server = EU_SERVER if "bitwarden.eu" in os.environ.get("BWS_SERVER_URL", "") else US_SERVER
+    key = cfg.get("api_key") or {}
+    bw = Bw(os.path.join(config_dir(), "bw-cli"), server)
+    try:
+        bw.open(values.get(key.get("client_id", "")), values.get(key.get("client_secret", "")))
+        sync(bw, cfg, wanted, values, a.check)
+    finally:
+        bw.lock()
+    if not a.check and not missing:
+        os.makedirs(config_dir(), mode=0o700, exist_ok=True)
+        with open(marker_path(cfg), "w") as f:
+            f.write(fingerprint(cfg, values) + "\n")
+
+
+def sync(bw, cfg, wanted, values, check):
+    marker, folder = cfg["marker"], cfg.get("folder")
+    folder_id = None
+    if folder:
+        folder_id = next((f["id"] for f in json.loads(bw.run("list", "folders")) if f.get("name") == folder), None)
+        if not folder_id:
+            if check:
+                print(f"Would create the folder {folder}")
+            else:
+                folder_id = json.loads(bw.run("create", "folder", stdin=bw.encode({"name": folder})))["id"]
+                print(f"Created the folder {folder}")
+    items = json.loads(bw.run("list", "items", "--folderid", folder_id)) if folder_id else \
+        [i for i in json.loads(bw.run("list", "items")) if not folder]
+    counts = {"created": 0, "updated": 0, "unchanged": 0}
+    for kind, spec, source in wanted:
+        cur = find_managed(items, marker, kind, spec, source)
+        want = desired_item(kind, spec, source, values, marker, folder_id, cur)
+        if cur is None:
+            print(f"{'Would create' if check else 'Created'}: {spec['name']}")
+            if not check:
+                bw.run("create", "item", stdin=bw.encode(want))
+            counts["created"] += 1
+        elif changes(cur, want):
+            print(f"{'Would update' if check else 'Updated'} {spec['name']}: {', '.join(changes(cur, want))}")
+            if not check:
+                bw.run("edit", "item", cur["id"], stdin=bw.encode(want))
+            counts["updated"] += 1
+        else:
+            counts["unchanged"] += 1
+    # Everything the config lists stays, even if its secret is missing for now.
+    keep = {source_tag(lg["secret"]) for lg in cfg.get("logins", [])} | {n["name"] for n in cfg.get("notes", [])}
+    for it in items:
+        if field(it, "managed-by") == marker and field(it, "source") not in keep:
+            if check:
+                print(f"Would offer to delete (no longer in the config): {it.get('name')}")
+            elif sys.stdin.isatty() and input(f"{it.get('name')} is no longer in the config. "
+                                              "Move it to the trash? [y/N] ").strip().lower().startswith("y"):
+                bw.run("delete", "item", it["id"])
+                print(f"Moved to the trash: {it.get('name')}")
+    verb = "Check only, nothing changed:" if check else "Done:"
+    print(f"{verb} {counts['created']} {'to create' if check else 'created'}, "
+          f"{counts['updated']} {'to update' if check else 'updated'}, {counts['unchanged']} unchanged.")
+
+
+# ----------------------------------------------------------------------- main
+
+def parser():
+    ap = argparse.ArgumentParser(prog="bws-kit", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=f"bws-kit {VERSION}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def proj(p, many=True):
+        if many:
+            p.add_argument("-p", "--project", action="append", help="project name or id (repeatable; default $BWS_PROJECT_ID)")
+        else:
+            p.add_argument("-p", "--project", help="project name or id (default $BWS_PROJECT_ID)")
+
+    p = sub.add_parser("login", help="save the access token (and project), test them")
+    p.add_argument("--eu", action="store_true", help="your account is on bitwarden.eu")
+    p.add_argument("--project", help="project name: created if missing, saved as BWS_PROJECT_ID")
+    p.set_defaults(fn=cmd_login)
+    sub.add_parser("token", help="replace a refused or expired access token").set_defaults(fn=cmd_token)
+    p = sub.add_parser("doctor", help="check tools, token and project access")
+    proj(p)
+    p.set_defaults(fn=cmd_doctor)
+    p = sub.add_parser("creds", help="read or write one saved credential")
+    p.add_argument("action", choices=["get", "set"])
+    p.add_argument("name", choices=CRED_NAMES)
+    p.add_argument("value", nargs="?")
+    p.set_defaults(fn=cmd_creds)
+    p = sub.add_parser("project", help="print a project's id, creating it if missing")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_project)
+    p = sub.add_parser("run", help="run a command with the projects' secrets as env vars")
+    proj(p)
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("keys", help="list secret names")
+    proj(p)
+    p.set_defaults(fn=cmd_keys)
+    p = sub.add_parser("get", help="print one secret's value")
+    proj(p)
+    p.add_argument("key")
+    p.add_argument("-n", "--no-newline", action="store_true")
+    p.set_defaults(fn=cmd_get)
+    p = sub.add_parser("ensure", help="create a secret if it's missing (never overwrites)")
+    proj(p, many=False)
+    p.add_argument("key")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--generate", metavar="strong|words[:N]")
+    src.add_argument("--ask", metavar="LABEL", help="ask for it")
+    src.add_argument("--command", metavar="SH", help="value from this shell command's output")
+    src.add_argument("--value-env", metavar="VAR", help="value from this environment variable")
+    p.add_argument("--hidden", action="store_true", help="with --ask: don't echo")
+    p.add_argument("--default", help="with --ask: used on Enter")
+    p.add_argument("--default-generate", metavar="strong|words[:N]", help="with --ask: generate on Enter")
+    p.add_argument("--note", help="note stored with the secret")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_ensure)
+    p = sub.add_parser("put", help="create a secret or replace its value")
+    proj(p, many=False)
+    p.add_argument("key")
+    p.add_argument("--ask", metavar="LABEL")
+    p.add_argument("--hidden", action="store_true")
+    p.add_argument("--stdin", action="store_true", help="read the value from stdin")
+    p.add_argument("--note")
+    p.set_defaults(fn=cmd_put)
+    p = sub.add_parser("gen", help="print a new random value")
+    p.add_argument("kind", choices=["strong", "words"])
+    p.add_argument("n", nargs="?", type=int, default=4)
+    p.set_defaults(fn=cmd_gen)
+    p = sub.add_parser("vault-sync", help="copy secrets into your personal vault (logins, notes)")
+    proj(p)
+    p.add_argument("config", help="JSON file (README, vault-sync)")
+    p.add_argument("--var", action="append", metavar="NAME=VALUE", help="fills {NAME} in the config")
+    p.add_argument("--check", action="store_true", help="show what would change; change nothing")
+    p.add_argument("--is-current", action="store_true",
+                   help="exit 0 if the last sync on this machine matches the secrets now (no vault access)")
+    p.set_defaults(fn=cmd_vault_sync)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        a.fn(a)
+    except BwsError as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        die("stopped", 130)
+
+
+if __name__ == "__main__":
+    main()

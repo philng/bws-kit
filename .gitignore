@@ -1,0 +1,8 @@
+# Never commit credentials or private names
+.env
+.env.*
+!.env.example
+bws.env
+.public-safe-names
+__pycache__/
+dist/

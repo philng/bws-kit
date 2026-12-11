@@ -1,0 +1,34 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes the release archive and its checksum. The tag
+# must match VERSION in bws-kit. Only this job can write, and only releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
+        with:
+          install: true
+      - name: checks
+        run: mise run check
+      - name: build
+        run: |
+          v="$(python3 -I bws-kit --version | cut -d' ' -f2)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME doesn't match VERSION $v in bws-kit"; exit 1; }
+          scripts/archive.sh
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Install: see README. SHA-256: $(cut -d' ' -f1 dist/*.sha256)"

@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Fake bws for the offline tests: state in $FAKE_BWS_STATE (JSON)."""
+import json, os, sys, uuid
+path = os.environ["FAKE_BWS_STATE"]
+st = json.load(open(path))
+args = []
+for a in sys.argv[1:]:
+    args += a.split("=", 1) if a.startswith("--") and "=" in a else [a]
+def opt(name):
+    if name in args:
+        i = args.index(name); v = args[i + 1]; del args[i:i + 2]; return v
+if os.environ.get("BWS_ACCESS_TOKEN") != st.get("token"):
+    sys.exit(print("Error: invalid_client", file=sys.stderr) or 1)
+opt("--output"); note = opt("--note"); value = opt("--value")
+args = [a for a in args if a != "--"]
+if args[:2] == ["project", "list"]:
+    print(json.dumps(st["projects"]))
+elif args[:2] == ["project", "create"]:
+    p = {"id": str(uuid.uuid4()), "name": args[2], "organizationId": "o"}
+    st["projects"].append(p); print(json.dumps(p))
+elif args[:2] == ["secret", "list"]:
+    s = [x for x in st["secrets"] if x["projectId"] == args[2]]
+    if not s:
+        sys.exit(print("Error: 404 Not Found", file=sys.stderr) or 1)
+    print(json.dumps(s))
+elif args[:2] == ["secret", "create"]:
+    st["secrets"].append({"id": str(uuid.uuid4()), "key": args[2], "value": args[3], "projectId": args[4], "note": note})
+elif args[:2] == ["secret", "edit"]:
+    for x in st["secrets"]:
+        if x["id"] == args[2]:
+            x["value"] = value
+else:
+    sys.exit(f"fake bws: unsupported {args}")
+json.dump(st, open(path, "w"))
